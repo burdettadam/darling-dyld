@@ -142,6 +142,7 @@ extern "C" int __fork();
 #include "SharedCacheRuntime.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+extern "C" const char* elfcalls_get_selected_runtime_root(void);
 #endif
 #include "StringUtils.h"
 #include "Tracing.h"
@@ -451,6 +452,36 @@ static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 static const char*					sSharedCacheOverrideDir;
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
+#ifdef DARLING
+// This is the published guest credential state, never an environment flag.
+static bool sDarlingRestrictedStartup = false;
+#if SUPPORT_ROOT_PATH
+static char sDarlingRuntimeRoot[4096];
+static const char* sDarlingRuntimeRootPaths[2] = { nullptr, nullptr };
+
+static void configureDarlingRuntimeRoot()
+{
+	const char* root = elfcalls_get_selected_runtime_root();
+	if ( root == nullptr )
+		return;
+	if ( root[0] != '/' || strlcpy(sDarlingRuntimeRoot, root, sizeof(sDarlingRuntimeRoot)) >= sizeof(sDarlingRuntimeRoot) )
+		halt("invalid selected loader runtime root");
+	// mldr received this single native root from the exact Server startup
+	// admission. It is independent of the caller's DYLD environment and stays
+	// available when that environment is restricted by guest issetugid().
+	sDarlingRuntimeRootPaths[0] = sDarlingRuntimeRoot;
+	gLinkContext.rootPaths = sDarlingRuntimeRoot[1] ? sDarlingRuntimeRootPaths : nullptr;
+	// Preserve the existing root-path/image-suffix incompatibility after
+	// moving the root out of public environment parsing. A literal '/' did
+	// not relocate paths in that parser and still permits ordinary suffixes.
+	if ( gLinkContext.rootPaths && gLinkContext.imageSuffix && *gLinkContext.imageSuffix ) {
+		warn("Ignoring DYLD_IMAGE_SUFFIX because a loader runtime root is in use.\n");
+		gLinkContext.imageSuffix = nullptr;
+	}
+	sEnv.hasOverride = true;
+}
+#endif
+#endif
 bool								gLogAPIs = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -2585,6 +2616,11 @@ static void checkVersionedPaths()
 //
 static void pruneEnvironmentVariables(const char* envp[], const char*** applep)
 {
+#ifdef DARLING
+	// The early tainted-startup pass precedes executable-path setup. It only
+	// removes caller variables; it must not interpret image or testing inputs.
+	if ( !sDarlingRestrictedStartup ) {
+#endif
 #if SUPPORT_LC_DYLD_ENVIRONMENT
 	checkLoadCommandEnvironmentVariables();
 #endif
@@ -2594,6 +2630,9 @@ static void pruneEnvironmentVariables(const char* envp[], const char*** applep)
 		if ( dyld3::internalInstall() )
             sSkipMain = true;
     }
+#ifdef DARLING
+	}
+#endif
 
 	// delete all DYLD_* and LD_LIBRARY_PATH environment variables
 	int removedCount = 0;
@@ -5642,6 +5681,19 @@ static void configureProcessRestrictions(const macho_header* mainExecutableMH, c
 		halt("amfi_check_dyld_policy_self() failed\n");
 #endif
 	}
+#ifdef DARLING
+	// Guest taint remains restrictive even when the ordinary signing policy
+	// or an entitlement would permit loader customization for other images.
+	if ( sDarlingRestrictedStartup ) {
+		gLinkContext.allowAtPaths = false;
+		gLinkContext.allowEnvVarsPrint = false;
+		gLinkContext.allowEnvVarsPath = false;
+		gLinkContext.allowEnvVarsSharedCache = false;
+		gLinkContext.allowClassicFallbackPaths = false;
+		gLinkContext.allowInsertFailures = false;
+		gLinkContext.allowInterposing = false;
+	}
+#endif
 }
 
 // called by _dyld_register_driverkit_main()
@@ -6772,6 +6824,14 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		int argc, const char* argv[], const char* envp[], const char* apple[], 
 		uintptr_t* startGlue)
 {
+#if defined(DARLING) && TARGET_OS_OSX
+	// mldr completed the exact guest credential transition before entering
+	// dyld. Remove caller loader variables before even the early platform and
+	// simulator decisions; the native runtime root has a separate handoff.
+	sDarlingRestrictedStartup = (issetugid() != 0);
+	if ( sDarlingRestrictedStartup )
+		pruneEnvironmentVariables(envp, &apple);
+#endif
 	if (dyld3::kdebug_trace_dyld_enabled(DBG_DYLD_TIMING_LAUNCH_EXECUTABLE)) {
 		launchTraceID = dyld3::kdebug_trace_dyld_duration_start(DBG_DYLD_TIMING_LAUNCH_EXECUTABLE, (uint64_t)mainExecutableMH, 0, 0);
 	}
@@ -7031,6 +7091,9 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 			gLinkContext.sharedRegionMode = ImageLoader::kDontUseSharedRegion;
 			break;
 	}
+#endif
+#if defined(DARLING) && SUPPORT_ROOT_PATH
+	configureDarlingRuntimeRoot();
 #endif
 	if ( sEnv.DYLD_PRINT_OPTS )
 		printOptions(argv);
