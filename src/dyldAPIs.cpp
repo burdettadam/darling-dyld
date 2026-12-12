@@ -53,10 +53,12 @@
 #include "ImageLoaderMachO.h"
 #include "dyld2.h"
 #include "dyldLibSystemInterface.h"
+#if !__ppc__ // the ppc dyld is dyld2 alone, without the shared cache and dyld3
 #include "DyldSharedCache.h"
 #include "dyld_objc_queries.h"
 #include "objc-shared-cache.h"
 #include "MachOFile.h"
+#endif
 
 #undef _POSIX_C_SOURCE
 #include <dlfcn.h>
@@ -149,8 +151,11 @@ static int sLastErrorNo;
 #ifdef DARLING
 extern "C" int mach_driver_get_dyld_fd(void);
 extern "C" void* elfcalls_get_pointer(void);
+#if __arm64__
 extern "C" size_t elfcalls_get_size(void);
+#endif
 extern "C" void mach_driver_set_dyld_fd(int fd);
+extern "C" void* __darling_maxprot_table_pointer(void);
 #if __arm64__
 // dyld's own (static) copy of libsystem_kernel's TSD lookup; see "__dyld_get_tsd_base" below.
 extern "C" void* sys_thread_get_tsd_base(void);
@@ -293,7 +298,11 @@ static const struct dyld_func dyld_funcs[] = {
 #endif
 #ifdef DARLING
 	{"__dyld_get_elfcalls", (void*)elfcalls_get_pointer },
+	// the per-process maximum-protection table (libsystem_kernel mman.c)
+	{"__dyld_get_maxprot_table", (void*)__darling_maxprot_table_pointer },
+#if __arm64__
 	{"__dyld_get_elfcalls_size", (void*)elfcalls_get_size },
+#endif
 	// On arm64 the Darwin TSD base lives in a table inside libsystem_kernel, and dyld links its own static
 	// copy of that table. dyld registers the main thread there (_pthread_set_self_dyld); libsystem_kernel.dylib
 	// uses this to register the same base in its table.
@@ -2235,6 +2244,7 @@ bool _dyld_is_memory_immutable(const void* addr, size_t length)
 	uintptr_t checkStart = (uintptr_t)addr;
 	uintptr_t checkEnd   = checkStart + length;
 
+#if !__ppc__
 	// quick check to see if in r/o region of shared cache.  If so return true.
     const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
     if ( cache != nullptr ) {
@@ -2244,6 +2254,7 @@ bool _dyld_is_memory_immutable(const void* addr, size_t length)
 		if ( (roStart < checkStart) && (checkEnd < roEnd) )
 			return true;
     }
+#endif
 
 	// Otherwise find if addr is in a dyld loaded image
 	ImageLoader* image = dyld::findImageContainingAddress(addr);
@@ -2279,6 +2290,7 @@ bool _dyld_get_shared_cache_uuid(uuid_t uuid)
 
 const void* _dyld_get_shared_cache_range(size_t* length)
 {
+#if !__ppc__
     const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
     if ( cache != nullptr ) {
         const dyld_cache_mapping_info* const mappings = (dyld_cache_mapping_info*)((char*)cache + cache->header.mappingOffset);
@@ -2286,25 +2298,34 @@ const void* _dyld_get_shared_cache_range(size_t* length)
         *length = (size_t)((lastMapping->address + lastMapping->size) - cache->unslidLoadAddress());
         return cache;
     }
+#endif
 	return nullptr;
 }
 
 bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 {
+#if __ppc__
+	return false;
+#else
 	const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
 	if ( (cache == nullptr) || !dyld_cache_image_index_valid(cache->header.imagesCount, imageIndex) )
 		return false;
 	return dyld::findLoadedImageByInstallPath(cache->getIndexedImagePath(imageIndex)) != nullptr;
+#endif
 }
 
 uint32_t _dyld_objc_class_count()
 {
+#if __ppc__
+	return 0;
+#else
 	const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
 	if ( cache == nullptr )
 		return 0;
 	const objc_opt::objc_opt_t* objcOpt = cache->objcOpt();
 	const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
 	return (classes != nullptr) ? classes->occupied : 0;
+#endif
 }
 
 void _dyld_images_for_addresses(unsigned count, const void* addresses[], struct dyld_image_uuid_offset infos[])
@@ -2350,5 +2371,3 @@ void _dyld_register_driverkit_main(void (*mainFunc)())
 {
 	dyld::setMainEntry(mainFunc);
 }
-
-
