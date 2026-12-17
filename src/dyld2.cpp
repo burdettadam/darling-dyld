@@ -119,6 +119,7 @@ extern "C" int __fork();
 
 #include "dyld2.h"
 #include "ImageLoader.h"
+#include "ImagePathIndex.h"
 #include "ImageLoaderMachO.h"
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
@@ -434,6 +435,10 @@ typedef ImageLoaderMachO* __ptrauth_dyld_address_auth MainExecutablePointerType;
 static MainExecutablePointerType	sMainExecutable = NULL;
 static size_t						sInsertedDylibCount = 0;
 static std::vector<ImageLoader*>	sAllImages;
+static std::vector<uint64_t>		sAllImageOrders;
+static ImagePathIndex<ImageLoader>	sImagesByPath;
+static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
+static uint64_t						sNextImageOrder = 0;
 static std::vector<ImageLoader*>	sImageRoots;
 static std::vector<ImageLoader*>	sImageFilesNeedingTermination;
 static std::vector<RegisteredDOF>	sImageFilesNeedingDOFUnregistration;
@@ -1689,7 +1694,17 @@ static void addImage(ImageLoader* image)
 {
 	// add to master list
     allImagesLock();
+        uint64_t order = ++sNextImageOrder;
         sAllImages.push_back(image);
+        sAllImageOrders.push_back(order);
+        if ( image->getPath() != NULL ) {
+            if ( !sImagesByPath.insert(image->getPathHash(), order, image) )
+                dyld::halt("dyld image path index out of memory");
+        }
+        if ( const char* installPath = image->getInstallPath() ) {
+            if ( !sImagesByInstallPath.insert(ImageLoader::hash(installPath), order, image) )
+                dyld::halt("dyld install path index out of memory");
+        }
     allImagesUnlock();
 	
 	// update mapped ranges
@@ -1782,11 +1797,20 @@ void removeImage(ImageLoader* image)
 
 	// remove from master list
     allImagesLock();
-        for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); it++) {
-            if ( *it == image ) {
-                sAllImages.erase(it);
+        bool removed = false;
+        for (size_t i = 0; i < sAllImages.size(); ++i) {
+            if ( sAllImages[i] == image ) {
+                sAllImages.erase(sAllImages.begin() + i);
+                sAllImageOrders.erase(sAllImageOrders.begin() + i);
+                removed = true;
                 break;
             }
+        }
+        if ( removed ) {
+            if ( image->getPath() != NULL )
+                sImagesByPath.remove(image->getPathHash(), image);
+            if ( const char* installPath = image->getInstallPath() )
+                sImagesByInstallPath.remove(ImageLoader::hash(installPath), image);
         }
     allImagesUnlock();
 	
@@ -3620,36 +3644,50 @@ static bool isSimulatorBinary(const uint8_t* firstPages, const char* path)
 #endif
 
 #ifdef DARLING
-// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), made only when
-// the code signing configuration asks for it. Reading, verifying and mapping
-// the copy ensures the bytes whose signature was checked are the bytes that
-// get mapped, even if the file changes in the meantime. The caller keeps its
-// own descriptor; only the copy's descriptor is owned here.
+// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), optional for
+// regular images and required for the simulator loader. Reading, verifying
+// and mapping the copy ensures that the mapped bytes are the verified bytes.
+// Only the copy's descriptor is owned here.
 class DarlingImageSnapshot {
 public:
+	DarlingImageSnapshot() : _fd(-1) {}
+
 	DarlingImageSnapshot(int source, const struct stat& stat_buf) : _fd(-1)
 	{
-		if ( !sDarlingCodeSigning.snapshotImages )
-			return;
+		if ( sDarlingCodeSigning.snapshotImages ) {
+			if ( const char* error = capture(source, stat_buf) )
+				throw error;
+		}
+	}
 
+	const char* capture(int source, const struct stat& stat_buf)
+	{
 		int snapshot = fcntl(source, DC_F_SNAPSHOT_IMAGE, 0);
 		if ( snapshot < 0 )
-			throwf("cannot snapshot image: errno=%d", errno);
+			return mkstringf("cannot snapshot image: errno=%d", errno);
 
 		// the rest of loading still uses the stat data of the file itself
 		struct stat snapshotStat;
 		if ( (fstat(snapshot, &snapshotStat) != 0) || (snapshotStat.st_size != stat_buf.st_size) ) {
 			close(snapshot);
-			throw "file changed while it was being loaded";
+			return "file changed while it was being loaded";
 		}
 
 		_fd = snapshot;
+		return nullptr;
 	}
 
 	~DarlingImageSnapshot()
 	{
-		if ( _fd >= 0 )
+		release();
+	}
+
+	void release()
+	{
+		if ( _fd >= 0 ) {
 			close(_fd);
+			_fd = -1;
+		}
 	}
 
 	DarlingImageSnapshot(const DarlingImageSnapshot&) = delete;
@@ -3996,48 +4034,53 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 	return NULL;
 }
 
+void indexImagePath(ImageLoader* image)
+{
+	if ( image == NULL || image->getPath() == NULL )
+		return;
+	allImagesLock();
+	for (size_t i = 0; i < sAllImages.size(); ++i) {
+		if ( sAllImages[i] == image ) {
+			if ( !sImagesByPath.insert(image->getPathHash(), sAllImageOrders[i], image) )
+				dyld::halt("dyld image path index out of memory");
+			break;
+		}
+	}
+	allImagesUnlock();
+}
+
 // look for path match with existing loaded images
 static ImageLoader* loadPhase5check(const char* path, const char* orgPath, const LoadContext& context)
 {
 	//dyld::log("%s(%s, %s)\n", __func__ , path, orgPath);
 	// search path against load-path and install-path of all already loaded images
-	uint32_t hash = ImageLoader::hash(path);
-	//dyld::log("check() hash=%d, path=%s\n", hash, path);
-	for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); it++) {
-		ImageLoader* anImage = *it;
-		// check hash first to cut down on strcmp calls
-		//dyld::log("    check() hash=%d, path=%s\n", anImage->getPathHash(), anImage->getPath());
-		if ( anImage->getPathHash() == hash ) {
-			if ( strcmp(path, anImage->getPath()) == 0 ) {
-				// if we are looking for a dylib don't return something else
-				if ( !context.mustBeDylib || anImage->isDylib() )
-					return anImage;
-			}
-		}
-		if ( context.matchByInstallName || anImage->matchInstallPath() ) {
+	const uint32_t hash = ImageLoader::hash(path);
+	const bool orgPathIsRPath = (orgPath != NULL) && (orgPath[0] == '@') && (strncmp(orgPath, "@rpath/", 7) == 0);
+	uint64_t bestOrder = UINT64_MAX;
+	ImageLoader* bestImage = NULL;
+
+	sImagesByPath.findEarliest(hash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+		const char* imagePath = anImage->getPath();
+		return imagePath != NULL && strcmp(path, imagePath) == 0 && (!context.mustBeDylib || anImage->isDylib());
+	});
+	sImagesByInstallPath.findEarliest(hash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+		if ( !context.matchByInstallName && !anImage->matchInstallPath() )
+			return false;
+		const char* installPath = anImage->getInstallPath();
+		return installPath != NULL && strcmp(path, installPath) == 0 && (!context.mustBeDylib || anImage->isDylib());
+	});
+	if ( orgPathIsRPath ) {
+		const uint32_t orgHash = ImageLoader::hash(orgPath);
+		sImagesByInstallPath.findEarliest(orgHash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+			if ( context.mustBeDylib && !anImage->isDylib() )
+				return false;
 			const char* installPath = anImage->getInstallPath();
-			if ( installPath != NULL) {
-				if ( strcmp(path, installPath) == 0 ) {
-					// if we are looking for a dylib don't return something else
-					if ( !context.mustBeDylib || anImage->isDylib() )
-						return anImage;
-				}
-			}
-		}
-		// an install name starting with @rpath should match by install name, not just real path
-		if ( (orgPath[0] == '@') && (strncmp(orgPath, "@rpath/", 7) == 0) ) {
-			const char* installPath = anImage->getInstallPath();
-			if ( installPath != NULL) {
-				if ( !context.mustBeDylib || anImage->isDylib() ) {
-					if ( strcmp(orgPath, installPath) == 0 )
-						return anImage;
-				}
-			}
-		}
+			return installPath != NULL && strcmp(orgPath, installPath) == 0;
+		});
 	}
-	
-	//dyld::log("%s(%s) => NULL\n", __func__,   path);
-	return NULL;
+
+	//dyld::log("%s(%s) => %p\n", __func__, path, bestImage);
+	return bestImage;
 }
 
 
@@ -5914,6 +5957,14 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 	if ( fstat(fd, &sb) == -1 )
 		return "stat(dyld_sim) failed";
 
+#ifdef DARLING
+	const int originalFD = fd;
+	DarlingImageSnapshot snapshot;
+	if ( const char* error = snapshot.capture(fd, sb) )
+		return error;
+	fd = snapshot.descriptor(fd);
+#endif
+
 	// read first page of dyld_sim file
 	uint8_t firstPage[4096];
 	if ( pread(fd, firstPage, 4096, 0) != 4096 )
@@ -6060,7 +6111,12 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		}
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
 	}
+#ifdef DARLING
+	snapshot.release();
+	close(originalFD);
+#else
 	close(fd);
+#endif
 
 	// Walk newly mapped dyld_sim load commands to find entry point
 	uintptr_t entry = 0;
@@ -7678,6 +7734,10 @@ reloadAllImages:
 			}
 			// note: we don't need to worry about inserted images because if DYLD_INSERT_LIBRARIES was set we would not be using the accelerator table
 			sAllImages.clear();
+			sAllImageOrders.clear();
+			sImagesByPath.clear();
+			sImagesByInstallPath.clear();
+			sNextImageOrder = 0;
 			sImageRoots.clear();
 			sImageFilesNeedingTermination.clear();
 			sImageFilesNeedingDOFUnregistration.clear();
