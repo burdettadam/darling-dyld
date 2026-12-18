@@ -55,6 +55,7 @@
 #include "dyldLibSystemInterface.h"
 #if !__ppc__ // the ppc dyld is dyld2 alone, without the shared cache and dyld3
 #include "DyldSharedCache.h"
+#include "ObjCSectionInfo.h"
 #include "dyld_objc_queries.h"
 #include "objc-shared-cache.h"
 #include "MachOFile.h"
@@ -240,6 +241,9 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
+#if !__ppc__
+    {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
+#endif
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
     {"__dyld_is_preoptimized_objc_image_loaded",		(void*)_dyld_is_preoptimized_objc_image_loaded },
     {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
@@ -675,6 +679,7 @@ const struct mach_header* addImage(void* callerAddress, const char* path, bool s
 		context.rpath				= &callersRPaths; 	// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 		if ( image != NULL ) {
 			if ( context.matchByInstallName )
@@ -932,6 +937,7 @@ NSObjectFileImageReturnCode NSCreateObjectFileImageFromFile(const char* pathName
 		context.rpath				= NULL; // support not yet implemented
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		ImageLoader* image = dyld::load(pathName, context, cacheIndex);
 		// Note:  We DO NOT link the image!  NSLinkModule will do that
 		if ( image != NULL ) {
@@ -1123,6 +1129,7 @@ NSModule NSLinkModule(NSObjectFileImage objectFileImage, const char* moduleName,
 		// for memory based images, set moduleName as the name anyone calling _dyld_get_image_name() will see
 		if ( objectFileImage->image->getPath() == NULL ) {
 			objectFileImage->image->setPath(moduleName);
+			dyld::indexImagePath(objectFileImage->image);
 			// <rdar://problem/8812589> dyld has NULL paths in image info array
 			dyld_image_info info;
 			info.imageLoadAddress = objectFileImage->image->machHeader();
@@ -1139,6 +1146,7 @@ NSModule NSLinkModule(NSObjectFileImage objectFileImage, const char* moduleName,
 		bool forceLazysBound = ( (options & NSLINKMODULE_OPTION_BINDNOW) != 0 );
 		
 		// load libraries, rebase, bind, to make this image usable
+		dyld::invalidateSearchDirCache();
 		dyld::link(objectFileImage->image, forceLazysBound, false, ImageLoader::RPathChain(NULL,NULL), UINT32_MAX);
 		
 		// bump reference count to keep this bundle from being garbage collected
@@ -1185,6 +1193,7 @@ static NSModule _dyld_link_module(NSObjectFileImage object_addr, size_t object_s
 			bool forceLazysBound = ( (options & NSLINKMODULE_OPTION_BINDNOW) != 0 );
 			
 			// load libraries, rebase, bind, to make this image usable
+			dyld::invalidateSearchDirCache();
 			dyld::link(image, forceLazysBound, false, ImageLoader::RPathChain(NULL,NULL), UINT32_MAX);
 			
 			// run initializers unless magic flag says not to
@@ -1514,6 +1523,7 @@ bool dlopen_preflight_internal(const char* path, void* callerAddress)
 		context.rpath			= &callersRPaths;	// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 		if ( image != NULL ) {
 			dyld::preflight(image, callersRPaths, cacheIndex);	// image object deleted by dyld::preflight()
@@ -1648,6 +1658,7 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 		context.rpath			= &callersRPaths;				// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 #if SUPPORT_ACCELERATE_TABLES
 		if ( (image != NULL) && (cacheIndex != UINT32_MAX) ) {
@@ -2136,7 +2147,15 @@ void* dlopen_compat(const char* path, int mode)
 }
 bool  dlopen_preflight_compat(const char* path)
 {
-	return dlopen_preflight_internal(path, (void*)dyld::mainExecutable()->machHeader());
+	bool lockHeld = false;
+	if ( (dyld::gLibSystemHelpers != NULL) && (dyld::gLibSystemHelpers->version >= 4) ) {
+		dyld::gLibSystemHelpers->acquireGlobalDyldLock();
+		lockHeld = true;
+	}
+	bool result = dlopen_preflight_internal(path, (void*)dyld::mainExecutable()->machHeader());
+	if ( lockHeld )
+		dyld::gLibSystemHelpers->releaseGlobalDyldLock();
+	return result;
 }
 void* dlsym_compat(void* handle, const char* symbolName)
 {
@@ -2283,6 +2302,19 @@ bool _dyld_get_shared_cache_uuid(uuid_t uuid)
 {
 	return dyld::sharedCacheUUID(uuid);
 }
+
+#if !__ppc__
+// The dyld executable has no dyld3/APIs.cpp, so it needs its own copy; libdyld's lives there.
+struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
+														   _dyld_section_location_info_t locationHandle,
+														   enum _dyld_section_location_kind kind)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s()\n", __func__);
+	(void)locationHandle;
+	return lookupObjCSectionInfo(mh, kind);
+}
+#endif
 
 const void* _dyld_get_shared_cache_range(size_t* length)
 {

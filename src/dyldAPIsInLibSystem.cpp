@@ -448,8 +448,11 @@ bool
 NSAddLibrary(
 const char* pathName)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddLibrary(pathName);
+	if ( gUseDyld3 ) {
+		bool result = dyld3::NSAddLibrary(pathName);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef bool (*funcType)(const char* pathName);
@@ -464,8 +467,11 @@ bool
 NSAddLibraryWithSearching(
 const char* pathName)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddLibrary(pathName);
+	if ( gUseDyld3 ) {
+		bool result = dyld3::NSAddLibrary(pathName);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef bool (*funcType)(const char* pathName);
@@ -481,8 +487,11 @@ NSAddImage(
 const char* image_name,
 uint32_t options)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddImage(image_name, options);
+	if ( gUseDyld3 ) {
+		const struct mach_header* result = dyld3::NSAddImage(image_name, options);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef const struct mach_header * (*funcType)(const char* image_name,
@@ -865,8 +874,11 @@ NSObjectFileImage objectFileImage,
 const char* moduleName,
 uint32_t options)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSLinkModule(objectFileImage, moduleName, options);
+	if ( gUseDyld3 ) {
+		NSModule result = dyld3::NSLinkModule(objectFileImage, moduleName, options);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef NSModule (*funcType)(NSObjectFileImage, const char*, unsigned long);
@@ -2213,6 +2225,13 @@ void dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cach
     (void)block;
 }
 
+void dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(const char* filePath))
+{
+    // The introspection API has no cache handle or backing files to report.
+    (void)cache;
+    (void)block;
+}
+
 void dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image))
 {
     (void)cache; (void)block;
@@ -2604,6 +2623,14 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 void _dyld_missing_symbol_abort()
 {
     return dyld3::_dyld_missing_symbol_abort();
+}
+
+struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
+                                                            _dyld_section_location_info_t locationHandle,
+                                                            enum _dyld_section_location_kind kind)
+{
+    // The image's own section list answers both loaders; the handle only saves that walk in dyld4.
+    return dyld3::_dyld_lookup_section_info(mh, locationHandle, kind);
 }
 
 const char* _dyld_get_objc_selector(const char* selName)
